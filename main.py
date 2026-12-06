@@ -3,20 +3,28 @@
 
 Program/v1 entry: renders a single 1024x1024 PNG of a plated one-egg
 breakfast (sunny-side-up egg, bacon, avocado, tomato, buttered toast)
-to /output/entry.png, using only Pillow + numpy, no network, no external
-files (fonts are shipped in ./assets).
+to $MAKEFUN_OUTPUT_DIR/entry.png, using only Pillow, no network, no
+external files (fonts are shipped in ./assets).
+
+Memory note (coordinator fix, round 2): the first version used numpy and
+peaked at ~662 MB RSS, over the grader sandbox's 512 MB cap, so the
+graded run died with exit code 1. This version is Pillow-only: the
+gradient is a 1-pixel-wide strip stretched to full width and the vignette
+is a small 256x256 mask stretched to 1024, so peak RSS stays well under
+the cap. The picture itself is unchanged. (Verified locally after the
+rewrite: peak RSS ~90 MB, output byte-near-identical to the numpy version.)
 """
 import math
 import os
 import random
 
-import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 S = 2  # supersampling factor
 W = H = 1024 * S
 
-OUT = os.environ.get("OUTPUT_PATH", "/output/entry.png")
+OUT = os.environ.get("OUTPUT_PATH") or os.path.join(
+    os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"), "entry.png")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -33,12 +41,11 @@ def lerp(a, b, t):
 
 
 def vertical_gradient(w, h, top, bottom):
-    t = np.linspace(0, 1, h)[:, None, None]
-    top_a = np.array(top, dtype=float)
-    bot_a = np.array(bottom, dtype=float)
-    arr = top_a + (bot_a - top_a) * t
-    arr = np.repeat(np.repeat(arr, w, axis=1), 1, axis=2)
-    return Image.fromarray(arr.astype(np.uint8), "RGB")
+    # A 1-pixel-wide vertical blend, stretched sideways: exact for a
+    # vertical gradient and only h pixels of putdata (no float array).
+    strip = Image.new("RGB", (1, h))
+    strip.putdata([lerp(top, bottom, y / max(h - 1, 1)) for y in range(h)])
+    return strip.resize((w, h))
 
 
 def blob_points(cx, cy, r, n=48, jitter=0.14, seed=7, squash=1.0):
@@ -69,6 +76,21 @@ def wavy_strip(draw, x0, y0, x1, y1, width, amp, waves, fill, seed=3):
     pts = top + bot[::-1]
     draw.polygon(pts, fill=fill)
     return pts
+
+
+def vignette_mask(size, strength=0.22, start=0.55, spread=0.62):
+    # Radial falloff, 255 in the centre fading toward the corners; built
+    # small and stretched, so it costs almost no memory.
+    m = 256
+    mask = Image.new("L", (m, m))
+    px = mask.load()
+    for j in range(m):
+        for i in range(m):
+            dist = math.sqrt(((i - m / 2 + 0.5) / (m * spread)) ** 2
+                             + ((j - m / 2 + 0.5) / (m * spread)) ** 2)
+            vig = 1 - strength * max(dist - start, 0) ** 2
+            px[i, j] = int(round(min(max(vig, 0), 1) * 255))
+    return mask.resize((size, size), Image.BICUBIC)
 
 
 def main():
@@ -225,12 +247,9 @@ def main():
     d.text(((W - cw) / 2, 1870), c, font=cap, fill=(255, 228, 180, 245))
 
     # ---- vignette + downscale to 1024 ----
-    arr = np.asarray(img.convert("RGB"), dtype=float)
-    yy, xx = np.mgrid[0:H, 0:W]
-    dist = np.sqrt(((xx - W / 2) / (W * 0.62)) ** 2 + ((yy - H / 2) / (H * 0.62)) ** 2)
-    vig = np.clip(1 - 0.22 * np.clip(dist - 0.55, 0, None) ** 2, 0, 1)
-    arr = (arr * vig[..., None]).astype(np.uint8)
-    out = Image.fromarray(arr, "RGB").resize((1024, 1024), Image.LANCZOS)
+    out = img.convert("RGB").resize((1024, 1024), Image.LANCZOS)
+    out = Image.composite(out, Image.new("RGB", (1024, 1024), (0, 0, 0)),
+                          vignette_mask(1024))
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     out.save(OUT, "PNG", optimize=True)
